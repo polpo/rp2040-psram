@@ -248,6 +248,10 @@ __force_inline static void __time_critical_func(pio_spi_write_async)(
 #elif defined(PSRAM_SPINLOCK)
     spi->spin_irq_state = spin_lock_blocking(spi->spinlock);
 #endif // PSRAM_SPINLOCK
+#elif defined(PSRAM_SPINLOCK)
+    // Hold the lock only while we start the transfer to prevent PSRAM access on the
+    // other core from slipping in this operation.
+    uint32_t irq_state = spin_lock_blocking(spi->spinlock);
 #endif // defined(PSRAM_ASYNC_SYNCHRONIZE)
     // Wait for all DMA to PSRAM to complete
     dma_channel_wait_for_finish_blocking(spi->write_dma_chan);
@@ -256,6 +260,9 @@ __force_inline static void __time_critical_func(pio_spi_write_async)(
     async_spi_inst = spi;
 
     dma_channel_transfer_from_buffer_now(spi->async_dma_chan, src, src_len);
+#if !defined(PSRAM_ASYNC_SYNCHRONIZE) && defined(PSRAM_SPINLOCK)
+    spin_unlock(spi->spinlock, irq_state);
+#endif
 }
 #endif
 
@@ -377,6 +384,92 @@ __force_inline static uint8_t psram_read8(psram_spi_inst_t* spi, uint32_t addr) 
 
     uint8_t val; 
     pio_spi_write_read_dma_blocking(spi, read8_command, sizeof(read8_command), &val, 1);
+    return val;
+};
+
+
+static uint8_t write8_xcore_command[] = {
+    40,         // 40 bits write
+    0,          // 0 bits read
+    0x02u,      // Write command
+    0, 0, 0,    // Address
+    0           // 8 bits data
+};
+/**
+ * @brief Cross-core variant of psram_write8() that is safe to use on one core
+ * while the other core uses psram_write*_async().
+ *
+ * The plain blocking psram_write8() does't wait for the asynchronous write
+ * channel, which is fine if blocking/async calls are interleaved on the same
+ * core. Across two cores there is also contention for the shared command
+ * buffer. This function has its own command buffer and waits for the async
+ * channel.
+ *
+ * Use this for PSRAM access made from a core not using the async writer.
+ */
+__force_inline static void psram_write8_xcore(psram_spi_inst_t* spi, uint32_t addr, uint8_t val) {
+#ifdef PSRAM_MUTEX
+    mutex_enter_blocking(&spi->mtx); 
+#elif defined(PSRAM_SPINLOCK)
+    spi->spin_irq_state = spin_lock_blocking(spi->spinlock);
+#endif // PSRAM_SPINLOCK
+    write8_xcore_command[3] = addr >> 16;
+    write8_xcore_command[4] = addr >> 8;
+    write8_xcore_command[5] = addr;
+    write8_xcore_command[6] = val;
+#if defined(PSRAM_ASYNC)
+    dma_channel_wait_for_finish_blocking(spi->async_dma_chan);
+#endif // PSRAM_ASYNC
+    dma_channel_transfer_from_buffer_now(spi->write_dma_chan, write8_xcore_command, sizeof(write8_xcore_command));
+    dma_channel_wait_for_finish_blocking(spi->write_dma_chan);
+#ifdef PSRAM_MUTEX
+    mutex_exit(&spi->mtx);
+#elif defined(PSRAM_SPINLOCK)
+    spin_unlock(spi->spinlock, spi->spin_irq_state);
+#endif // PSRAM_SPINLOCK
+};
+
+static uint8_t read8_xcore_command[] = {
+    40,         // 40 bits write
+    8,          // 8 bits read
+    0x0bu,      // Fast read command
+    0, 0, 0,    // Address
+    0           // 8 delay cycles
+};
+/**
+ * @brief Cross-core variant of psram_read8() that is safe to use on one core
+ * while the other core uses psram_write*_async().
+ *
+ * The plain blocking psram_read8() doesn't wait for the asynchronous write
+ * channel, which is fine if blocking/async calls are interleaved on the same
+ * core. Across two cores there is also contention for the shared command
+ * buffer. This function has its own command buffer and waits for the async
+ * channel.
+ *
+ * Use this for PSRAM access made from a core not using the async writer.
+ */
+__force_inline static uint8_t psram_read8_xcore(psram_spi_inst_t* spi, uint32_t addr) {
+    uint8_t val;
+#ifdef PSRAM_MUTEX
+    mutex_enter_blocking(&spi->mtx); 
+#elif defined(PSRAM_SPINLOCK)
+    spi->spin_irq_state = spin_lock_blocking(spi->spinlock);
+#endif // PSRAM_SPINLOCK
+    read8_xcore_command[3] = addr >> 16;
+    read8_xcore_command[4] = addr >> 8;
+    read8_xcore_command[5] = addr;
+#if defined(PSRAM_ASYNC)
+    dma_channel_wait_for_finish_blocking(spi->async_dma_chan);
+#endif // PSRAM_ASYNC
+    dma_channel_transfer_from_buffer_now(spi->write_dma_chan, read8_xcore_command, sizeof(read8_xcore_command));
+    dma_channel_transfer_to_buffer_now(spi->read_dma_chan, &val, 1);
+    dma_channel_wait_for_finish_blocking(spi->write_dma_chan);
+    dma_channel_wait_for_finish_blocking(spi->read_dma_chan);
+#ifdef PSRAM_MUTEX
+    mutex_exit(&spi->mtx);
+#elif defined(PSRAM_SPINLOCK)
+    spin_unlock(spi->spinlock, spi->spin_irq_state);
+#endif // PSRAM_SPINLOCK
     return val;
 };
 
